@@ -66,13 +66,17 @@ public:
     {}
 
     /// Run TTCI_runner, save its result, then reload the saved grid and tree.
+    /// cond is an optional thread-safe predicate on grid coordinates that
+    /// filters pivots, not function evaluations. A single binary site has
+    /// no pivots and is sampled exactly regardless of cond.
     static QuanticsIntegrator_kD fit(
         mGrid grid,
         std::function<Scalar(const std::vector<RealScalar>&)> function,
         xfac_quad_runner::ttci_runner_param<Scalar> parameters,
         const std::string& save_prefix,
         FitOptions options = {},
-        std::shared_ptr<spdlog::logger> logger = nullptr
+        std::shared_ptr<spdlog::logger> logger = nullptr,
+        std::function<bool(const std::vector<RealScalar>&)> cond = {}
     ){
         // Validate the grid before fitting or creating output files.
         validate_grid(grid);
@@ -112,12 +116,39 @@ public:
                 std::move(grid), std::move(tree), std::move(parameters),
                 std::move(function), std::move(logger));
             runner.fit(options.additional_pivots, options.verbose, /*do_save=*/true,
-                       save_prefix, options.nb_point_res);
+                       save_prefix, options.nb_point_res, std::move(cond));
         }
         // reload the saved grid and tree and return QuanticsIntegrator_kD instance
         return QuanticsIntegrator_kD(
             mGrid(save_prefix + "_multgrid_E.json"),
             mState(save_prefix + ".tt", max_bond_dim, reltol, /*w=*/-1));
+    }
+
+    /// Optionally restrict pivot selection to the gap simplex. When enabled,
+    /// all axes must share the same bounds [0, t_max).
+    static QuanticsIntegrator_kD fit(
+        mGrid grid,
+        std::function<Scalar(const std::vector<RealScalar>&)> function,
+        xfac_quad_runner::ttci_runner_param<Scalar> parameters,
+        const std::string& save_prefix,
+        FitOptions options,
+        std::shared_ptr<spdlog::logger> logger,
+        bool do_cond_simplex)
+    {
+        std::function<bool(const std::vector<RealScalar>&)> cond;
+        if (do_cond_simplex) {
+            validate_grid(grid);
+            const RealScalar t_max = grid.get_b().front();
+            for (int axis = 0; axis < grid.get_dim(); ++axis) {
+                if (grid.get_a()[axis] != RealScalar(0) || grid.get_b()[axis] != t_max) {
+                    throw std::invalid_argument(
+                        "QuanticsIntegrator_kD::fit: simplex pivot filtering requires identical zero-based bounds");
+                }
+            }
+            cond = cond_simplex_function_maker(t_max);
+        }
+        return fit(std::move(grid), std::move(function), std::move(parameters),
+                   save_prefix, std::move(options), std::move(logger), std::move(cond));
     }
 
     // ======================================================================
@@ -418,6 +449,18 @@ public:
         for (const auto& t : times)
             ids.push_back(simplex_sample_id(grid, t));
         return simplex_values.eval_list(ids);
+    }
+
+    /// Allow pivots whose gap sum is at most t_max, including the boundary.
+    [[nodiscard]] static std::function<bool(const std::vector<RealScalar>&)>
+    cond_simplex_function_maker(RealScalar t_max)
+    {
+        return [t_max](const std::vector<RealScalar>& gaps) {
+            RealScalar sum(0);
+            for (const RealScalar& gap : gaps)
+                sum += gap;
+            return sum <= t_max;
+        };
     }
 
 private:
