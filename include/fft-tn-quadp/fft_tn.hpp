@@ -9,7 +9,6 @@
 #include <limits>
 #include <sstream>
 #include <tuple>
-#include <type_traits>
 #include <vector>
 
 #include "TensorQuadOperation/mps_base.hpp"
@@ -219,27 +218,13 @@ public:
         if (l_disc.size() != l_f_disc.size())
             throw std::invalid_argument("l_disc and l_f_disc must have equal length");
 
+        const int nB = grid.get_nBits();
+        const Sint N_orig = Sint(1) << (nB - padding_bit);
+        const auto idx = _discontinuity_indices("fft_discontinuous_with_loop", l_disc, N_orig);
+
         // 1. Reverse cores -> MSB-first
         mps = MPS<Cscalar>(reverse_cores(mps.get_core()), mps.get_max_bond_dim(),
                         mps.get_reltol(), mps.get_w());
-
-        const int nB = int(mps.get_core().size());
-        const Sint N_orig = Sint(1) << (nB - padding_bit);
-        const RealScalar a = grid.get_a(), dx = grid.get_dx();
-
-        // --- validate and index the discontinuities (conditions 1 and 6) ---
-        std::vector<Sint> idx;
-        for (size_t j = 0; j < l_disc.size(); ++j) {
-            RealScalar q = (l_disc[j] - a) / dx;
-            const Sint i = _round_to_sint(q);
-            _warn_if_discontinuity_is_off_grid(
-                "fft_discontinuous_with_loop", j, l_disc[j], a, dx, q, i);
-            if (i <= Sint(0) || i >= N_orig)
-                throw std::invalid_argument("discontinuity outside (a, b)");
-            if (j > 0 && i <= idx.back())
-                throw std::invalid_argument("l_disc must be strictly increasing");
-            idx.push_back(i);
-        }
 
         auto bits_of = [nB](Sint n) {
             std::vector<int> v(nB, 0);
@@ -321,17 +306,16 @@ public:
         if (l_disc.size() != l_f_disc.size())
             throw std::invalid_argument("l_disc and l_f_disc must have equal length");
 
+        const int nB = grid.get_nBits();
+        const Sint N_orig = Sint(1) << (nB - padding_bit);
+        const auto idx = _discontinuity_indices("fft_discontinuous_loopless", l_disc, N_orig);
+
         // 1. Reverse cores -> MSB-first, for endian consistency with the QFT MPO
         mps = MPS<Cscalar>(reverse_cores(mps.get_core()), mps.get_max_bond_dim(),
                         mps.get_reltol(), mps.get_w());
 
         // 2. Endpoint and discontinuity corrections, all before the QFT
         {
-            const int  nB     = int(mps.get_core().size());
-            const Sint N_orig = Sint(1) << (nB - padding_bit);
-            const RealScalar a  = grid.get_a();
-            const RealScalar dx = grid.get_dx();
-
             auto bits_of = [nB](Sint n) {
                 std::vector<int> v(nB, 0);
                 for (int k = 0; k < nB; ++k)
@@ -343,19 +327,8 @@ public:
             // Evaluate every value against the ORIGINAL mps before modifying it.
             std::vector<std::vector<int>> d_bits;
             std::vector<Cscalar>          d_delta;
-            Sint prev = Sint(0);
-            for (size_t j = 0; j < l_disc.size(); ++j) {
-                RealScalar q = (l_disc[j] - a) / dx;
-                const Sint i = _round_to_sint(q);
-                _warn_if_discontinuity_is_off_grid(
-                    "fft_discontinuous_loopless", j, l_disc[j], a, dx, q, i);
-                if (i <= Sint(0) || i >= N_orig)
-                    throw std::invalid_argument("discontinuity outside (a, b)");
-                if (j > 0 && i <= prev)
-                    throw std::invalid_argument("l_disc must be strictly increasing");
-                prev = i;
-
-                auto b_j = bits_of(i);
+            for (size_t j = 0; j < idx.size(); ++j) {
+                auto b_j = bits_of(idx[j]);
                 Cscalar g_j = mps.eval(b_j);                       // right limit, on grid
                 d_bits.push_back(b_j);
                 d_delta.push_back((l_f_disc[j] - g_j) / Cscalar(2, 0));
@@ -597,17 +570,39 @@ private:
         return MPS<Cscalar>(std::move(cores));
     }
 
-    static void _warn_if_discontinuity_is_off_grid(
-        const char* implementation,
-        size_t discontinuity_number,
-        RealScalar discontinuity,
-        RealScalar a,
-        RealScalar dx,
-        RealScalar q,
-        Sint nearest_index)
+    std::vector<Sint> _discontinuity_indices(const char* implementation,
+                                             const std::vector<RealScalar>& points,
+                                             Sint N_orig) const
+    {
+        std::vector<Sint> indices;
+        indices.reserve(points.size());
+        for (size_t j = 0; j < points.size(); ++j) {
+            const auto& x = points[j];
+            // QTGrid clamps points rounding to N onto N-1. The FFT must instead
+            // reject the endpoint; with padding it has its own slot at N_orig.
+            if (!(grid.get_a() < x && x < grid.get_b()) ||
+                (padding_bit == 0 && grid.get_b() - x <= grid.get_dx() / RealScalar(2)))
+                throw std::invalid_argument("discontinuity outside (a, b)");
+            const Sint i = grid.coord_to_index(x);
+            if (i <= Sint(0) || i >= N_orig)
+                throw std::invalid_argument("discontinuity outside (a, b)");
+            if (!indices.empty() && i <= indices.back())
+                throw std::invalid_argument("l_disc must be strictly increasing");
+            _warn_if_discontinuity_is_off_grid(implementation, j, x, i);
+            indices.push_back(i);
+        }
+        return indices;
+    }
+
+    void _warn_if_discontinuity_is_off_grid(const char* implementation,
+                                           size_t discontinuity_number,
+                                           RealScalar discontinuity,
+                                           Sint nearest_index) const
     {
         using std::abs;
-        const RealScalar grid_error = abs(q - RealScalar(nearest_index));
+        const RealScalar dx = grid.get_dx();
+        const RealScalar q = (discontinuity - grid.get_x_ref()) / dx;
+        const RealScalar grid_error = abs(q - RealScalar(nearest_index - grid.get_k_offset()));
         const RealScalar warning_threshold = RealScalar(1e-9);
         if (grid_error <= warning_threshold)
             return;
@@ -622,37 +617,15 @@ private:
                 << "[FFT warning] " << implementation
                 << ": discontinuity[" << discontinuity_number << "]"
                 << "; x=" << discontinuity
-                << ", a=" << a
+                << ", a=" << grid.get_a()
                 << ", dx=" << dx
-                << ", q=" << q
+                << ", relative_index=" << q
                 << ", nearest_index=" << RealScalar(nearest_index)
-                << ", |q-index|=" << grid_error
+                << ", grid_error=" << grid_error
                 << ", approximate_ulps=" << grid_error / ulp_scale
                 << ", warning_threshold=" << warning_threshold
                 << '\n';
         std::cerr << warning.str();
-    }
-
-    // Round a grid coordinate directly to the configured index type. In
-    // particular, preserve both components of dd_128 instead of narrowing
-    // through long long.
-    static Sint _round_to_sint(RealScalar value)
-    {
-        using std::ceil;
-        using std::floor;
-        const RealScalar rounded = value < RealScalar(0)
-            ? ceil(value - RealScalar(0.5))
-            : floor(value + RealScalar(0.5));
-
-        if constexpr (std::is_same_v<RealScalar, dd_128>) {
-            return static_cast<Sint>(rounded._hi())
-                 + static_cast<Sint>(rounded._lo());
-        } else if constexpr (std::is_arithmetic_v<Sint>
-                             || std::is_same_v<Sint, __int128>) {
-            return static_cast<Sint>(rounded);
-        } else {
-            return rounded.template convert_to<Sint>();
-        }
     }
 
     // Diagonal indicator for L <= n < U, as an MPS over MSB-first bits.

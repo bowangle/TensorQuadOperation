@@ -120,6 +120,38 @@ util::i128 round_to_i128(const Real& x)
     return static_cast<util::i128>(llround(x));
 }
 
+// Use the runner's signed relative-error convention for all FFT comparisons.
+template <typename Real>
+TTErrorOnGrid<Real> make_error_report(std::vector<Real> points,
+                                      std::vector<std::complex<Real>> reference,
+                                      std::vector<std::complex<Real>> values)
+{
+    using xfac_quad_runner::xf_qd_detail::relative_error;
+    TTErrorOnGrid<Real> out;
+    const auto count = points.size();
+    out.real_abs.resize(count);
+    out.imag_abs.resize(count);
+    out.abs_abs.resize(count);
+    out.real_rel.resize(count);
+    out.imag_rel.resize(count);
+    out.abs_rel.resize(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto diff = reference[i] - values[i];
+        const Real norm = std::abs(reference[i]);
+        out.real_abs[i] = diff.real();
+        out.imag_abs[i] = diff.imag();
+        out.abs_abs[i] = std::abs(diff);
+        out.real_rel[i] = relative_error(diff.real(), norm);
+        out.imag_rel[i] = relative_error(diff.imag(), norm);
+        out.abs_rel[i] = relative_error(out.abs_abs[i], norm);
+    }
+    out.l_point = std::move(points);
+    out.l_ref = std::move(reference);
+    out.l_tt = std::move(values);
+    out.compute_summary();
+    return out;
+}
+
 } // namespace detail
 
 // The functions below mirror TEST_FUNCTIONS in syst_1/test/test_fft_mpo.py.
@@ -373,8 +405,6 @@ error_reference_fft_mps(
     const FFTReference<ComplexT>& reference,
     const MPS<ComplexT>& mps)
 {
-    using Real = typename Eigen::NumTraits<ComplexT>::Real;
-
     if (reference.values.size() != reference.N ||
         reference.points.size() != reference.N)
         throw std::invalid_argument("error_reference_fft_mps: inconsistent reference sizes");
@@ -389,40 +419,7 @@ error_reference_fft_mps(
         for (std::size_t bit = 0; bit < nBit; ++bit)
             ids[i][bit] = int((i >> bit) & std::size_t(1));
 
-    const std::vector<ComplexT> mps_values = mps.eval_list(ids);
-
-    TTErrorOnGrid<Real> out;
-    out.real_abs.resize(reference.N);
-    out.real_rel.resize(reference.N);
-    out.imag_abs.resize(reference.N);
-    out.imag_rel.resize(reference.N);
-    out.abs_abs.resize(reference.N);
-    out.abs_rel.resize(reference.N);
-
-    for (std::size_t i = 0; i < reference.N; ++i) {
-        const ComplexT diff = reference.values[i] - mps_values[i];
-        const Real ref_norm = std::abs(reference.values[i]);
-
-        out.real_abs[i] = diff.real();
-        out.imag_abs[i] = diff.imag();
-        out.abs_abs[i] = std::abs(diff);
-
-        if (ref_norm != Real(0)) {
-            out.real_rel[i] = diff.real() / ref_norm;
-            out.imag_rel[i] = diff.imag() / ref_norm;
-            out.abs_rel[i] = out.abs_abs[i] / ref_norm;
-        } else {
-            out.real_rel[i] = Real(0);
-            out.imag_rel[i] = Real(0);
-            out.abs_rel[i] = Real(0);
-        }
-    }
-
-    out.l_point = reference.points;
-    out.l_ref = reference.values;
-    out.l_tt = mps_values;
-    out.compute_summary();
-    return out;
+    return detail::make_error_report(reference.points, reference.values, mps.eval_list(ids));
 }
 
 // Reference values for selected outputs of a zero-padded FFT. N is the
@@ -540,8 +537,6 @@ error_sampled_reference_fft_mps(
     const SampledFFTReference<ComplexT>& reference,
     const MPS<ComplexT>& mps)
 {
-    using Real = typename Eigen::NumTraits<ComplexT>::Real;
-
     const std::size_t count = reference.indices.size();
     if (reference.values.size() != count || reference.points.size() != count)
         throw std::invalid_argument(
@@ -562,40 +557,7 @@ error_sampled_reference_fft_mps(
             ids[i][bit] = int((reference.indices[i] >> bit) & std::size_t(1));
     }
 
-    const std::vector<ComplexT> mps_values = mps.eval_list(ids);
-
-    TTErrorOnGrid<Real> out;
-    out.real_abs.resize(count);
-    out.real_rel.resize(count);
-    out.imag_abs.resize(count);
-    out.imag_rel.resize(count);
-    out.abs_abs.resize(count);
-    out.abs_rel.resize(count);
-
-    for (std::size_t i = 0; i < count; ++i) {
-        const ComplexT diff = reference.values[i] - mps_values[i];
-        const Real ref_norm = std::abs(reference.values[i]);
-
-        out.real_abs[i] = diff.real();
-        out.imag_abs[i] = diff.imag();
-        out.abs_abs[i] = std::abs(diff);
-
-        if (ref_norm != Real(0)) {
-            out.real_rel[i] = diff.real() / ref_norm;
-            out.imag_rel[i] = diff.imag() / ref_norm;
-            out.abs_rel[i] = out.abs_abs[i] / ref_norm;
-        } else {
-            out.real_rel[i] = Real(0);
-            out.imag_rel[i] = Real(0);
-            out.abs_rel[i] = Real(0);
-        }
-    }
-
-    out.l_point = reference.points;
-    out.l_ref = reference.values;
-    out.l_tt = mps_values;
-    out.compute_summary();
-    return out;
+    return detail::make_error_report(reference.points, reference.values, mps.eval_list(ids));
 }
 
 template <typename ComplexT, typename Sint>
@@ -656,8 +618,8 @@ void tci_function_for_test(
     runner.fit(additional_pivot, /*verbose=*/true, /*do_save=*/true, prefix, kNbPointRes, E_discontinuity);
 }
 
-// Compare two MPS on the same grid, evaluating at nb_point points.
-// If use_logspace is true, points are distributed logarithmically (requires a > 0).
+// Compare two MPS at evenly spaced grid indices from 0 to N-1 (ties upward).
+// Logarithmic targets are snapped to the grid. Report the actual sampled coordinates.
 template <typename ComplexT, typename Sint>
 TTErrorOnGrid<typename Eigen::NumTraits<ComplexT>::Real> error_TT_on_grid_point(
     const MPS<ComplexT>& tt_ref,
@@ -668,67 +630,44 @@ TTErrorOnGrid<typename Eigen::NumTraits<ComplexT>::Real> error_TT_on_grid_point(
 {
     using Real = typename Eigen::NumTraits<ComplexT>::Real;
 
-    TTErrorOnGrid<Real> out;
-    out.real_abs.resize(nb_point);
-    out.real_rel.resize(nb_point);
-    out.imag_abs.resize(nb_point);
-    out.imag_rel.resize(nb_point);
-    out.abs_abs.resize(nb_point);
-    out.abs_rel.resize(nb_point);
+    xfac_quad_runner::xf_qd_detail::check_sample_count(nb_point);
+    const auto bits = static_cast<std::size_t>(grid.get_nBits());
+    if (tt_ref.get_core().size() != bits || tt.get_core().size() != bits)
+        throw std::invalid_argument("error_TT_on_grid_point: MPS size does not match the grid");
+    if (use_logspace && grid.get_a() <= Real(0))
+        throw std::invalid_argument("error_TT_on_grid_point: logspace requires a > 0");
 
-    std::vector<Real> l_point(nb_point);
+    std::vector<Real> points;
+    std::vector<std::vector<int>> ids;
+    points.reserve(nb_point);
+    ids.reserve(nb_point);
+    auto sample = [&](Sint k) {
+        ids.push_back(grid.index_to_id(k));
+        points.push_back(grid.index_to_coord(k));
+    };
 
-    if (use_logspace) {
-        Real log_a = std::log(grid.get_a());
-        Real log_b = std::log(grid.get_b());
-        for (int i = 0; i < nb_point; ++i) {
-            Real t = Real(i) / Real(nb_point - 1);
-            l_point[i] = std::exp(log_a + t * (log_b - log_a));
+    const Sint last = grid.get_N() - 1;
+    const int intervals = nb_point - 1;
+    if (nb_point == 1) {
+        sample(0);
+    } else if (use_logspace) {
+        using std::log;
+        const Real start = log(grid.get_a());
+        const Real span = log(grid.index_to_coord(last)) - start;
+        sample(0);
+        for (int i = 1; i < intervals; ++i) {
+            const Real target = detail::exp_value(start + span * (Real(i) / Real(intervals)));
+            sample(grid.coord_to_index(target));
         }
+        sample(last);
     } else {
-        l_point = linspace(grid.get_a(), grid.get_b(), nb_point);
+        // Split the product so i * last cannot overflow even for 126-bit grids.
+        const Sint stride = last / intervals;
+        const long long remainder = static_cast<long long>(last % intervals);
+        for (int i = 0; i < nb_point; ++i)
+            sample(i * stride + (i * remainder + intervals / 2) / intervals);
     }
-
-    std::vector<ComplexT> l_ref_i(nb_point);
-    std::vector<ComplexT> l_res_tt(nb_point);
-
-    // Build the list of grid IDs once
-    std::vector<std::vector<int>> ids(nb_point);
-    for (int i = 0; i < nb_point; ++i)
-        ids[i] = grid.coord_to_id(l_point[i]);
-
-    // Parallel evaluation of both MPS
-    l_ref_i = tt_ref.eval_list(ids);
-    l_res_tt = tt.eval_list(ids);
-
-    for (int i = 0; i < nb_point; i++) {
-        ComplexT ref_i = l_ref_i[i];
-        ComplexT res_tt = l_res_tt[i];
-        ComplexT diff = ref_i - res_tt;
-
-        Real abs_diff = std::abs(diff);
-        Real ref_norm = std::abs(ref_i);
-
-        out.real_abs[i] = diff.real();
-        out.imag_abs[i] = diff.imag();
-        out.abs_abs[i]  = abs_diff;
-
-        if (ref_norm != Real(0)) {
-            out.real_rel[i] = diff.real() / ref_norm;
-            out.imag_rel[i] = diff.imag() / ref_norm;
-            out.abs_rel[i]  = abs_diff / ref_norm;
-        } else {
-            out.real_rel[i] = 0;
-            out.imag_rel[i] = 0;
-            out.abs_rel[i]  = 0;
-        }
-    }
-    out.l_point = l_point;
-    out.l_ref = l_ref_i;
-    out.l_tt = l_res_tt;
-
-    out.compute_summary();
-    return out;
+    return detail::make_error_report(std::move(points), tt_ref.eval_list(ids), tt.eval_list(ids));
 }
 
 // Data saved by tci_function_for_test for one function.

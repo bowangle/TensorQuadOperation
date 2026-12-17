@@ -10,6 +10,7 @@
 #include <catch2/catch.hpp>
 
 #include "fft-tn-quadp/fft_tn.hpp"
+#include "TensorQuadOperation/generic_construction.hpp"
 #include "type_int128.h"
 #include "fft-tn-quadp/test_common.hpp"
 
@@ -39,6 +40,121 @@ std::vector<std::size_t> make_sampled_fft_indices(
 }
 
 } // namespace
+
+TEST_CASE("FFT discontinuities use the original grid's interior indices", "[fft][double][discontinuities]")
+{
+    using Complex = std::complex<double>;
+    using Sint = util::i128;
+    using TensorQuadOperation::analytic_mps_construction::make_one_mps;
+    const bool loopless = GENERATE(false, true);
+    const int padding = GENERATE(0, 1);
+    CAPTURE(loopless, padding);
+
+    auto transform = [&](int bits, const std::vector<double>& points) {
+        // Substitute the identity for the QFT to inspect the corrected MSB-first samples.
+        const auto identity = TensorQuadOperation::MPO<Complex>::from_mps(
+            make_one_mps<Complex>(bits + padding));
+        FFTmps<Complex, Sint> fft(make_one_mps<Complex>(bits), {0., 1., bits}, identity, padding);
+        const std::vector<Complex> left_limits(points.size(), Complex(3));
+        if (loopless)
+            fft.fft_discontinuous_loopless(points, left_limits, 1., /*do_shift=*/false);
+        else
+            fft.fft_discontinuous_with_loop(points, left_limits, 1., /*do_shift=*/false);
+        return fft;
+    };
+
+    SECTION("adding half to an exact odd index would round it up") {
+        constexpr int bits = 53;
+        constexpr Sint index = (Sint(1) << 52) + 1;
+        const qtgrid::QTGrid<double, Sint> grid(0., 1., bits);
+        const auto fft = transform(bits, {grid.index_to_coord(index)});
+        const double scale = std::sqrt(std::ldexp(1., bits + padding)) * grid.get_dx() / (2 * pi<double>());
+        auto sample = [&](Sint i) {
+            auto id = grid.index_to_id(i);
+            id.resize(bits + padding, 0);
+            std::reverse(id.begin(), id.end());
+            return fft.eval(id) / scale;
+        };
+        REQUIRE(std::abs(sample(index) - 2.) < 1e-6);
+        REQUIRE(std::abs(sample(index + 1) - 1.) < 1e-6);
+    }
+
+    SECTION("endpoints, padding and duplicate slots are not interior discontinuities") {
+        for (double x : {0., 0.01, 0.9375, 1., 1.25}) {
+            CAPTURE(x);
+            REQUIRE_THROWS_AS(transform(3, {x}), std::invalid_argument);
+        }
+        REQUIRE_THROWS_AS(transform(3, {0.5, 0.51}), std::invalid_argument);
+        REQUIRE_THROWS_AS(transform(3, {0.5, 0.25}), std::invalid_argument);
+    }
+}
+
+TEST_CASE("FFT error reports distinguish zero matches from mismatches", "[fft][double][errors]")
+{
+    using Complex = std::complex<double>;
+    using TensorQuadOperation::analytic_mps_construction::make_basis_mps;
+    const qtgrid::QTGrid<double, long long> grid(0., 1., 2);
+    auto reference = make_basis_mps<Complex>({0, 1});
+    reference *= 2.;
+    auto actual = make_basis_mps<Complex>({1, 0});
+    actual *= Complex(3., -4.);
+    const fft_tn_test::FFTReference<Complex> dense{4, {0., .25, .5, .75}, {0., 0., 2., 0.}};
+    const fft_tn_test::SampledFFTReference<Complex> sampled{4, {0, 1, 2}, {0., .25, .5}, {0., 0., 2.}};
+    const double inf = std::numeric_limits<double>::infinity();
+    auto check = [&](const auto& error) {
+        REQUIRE(error.abs_rel[0] == 0.);
+        REQUIRE(error.abs_abs[1] == 5.);
+        REQUIRE(error.real_rel[1] == -inf);
+        REQUIRE(error.imag_rel[1] == inf);
+        REQUIRE(error.abs_rel[1] == inf);
+        REQUIRE(error.abs_rel[2] == 1.);
+        REQUIRE(error.abs_rel_max == inf);
+        REQUIRE(error.abs_rel_mean == inf);
+    };
+    check(fft_tn_test::error_reference_fft_mps(dense, actual));
+    check(fft_tn_test::error_sampled_reference_fft_mps(sampled, actual));
+    check(fft_tn_test::error_TT_on_grid_point(reference, actual, grid, 4));
+}
+
+TEST_CASE("FFT error sampling uses exact grid IDs and reports their coordinates", "[fft][double][errors]")
+{
+    using Complex = std::complex<double>;
+    using Grid = qtgrid::QTGrid<double, util::i128>;
+    using namespace TensorQuadOperation::analytic_mps_construction;
+    using fft_tn_test::error_TT_on_grid_point;
+
+    SECTION("wide indices survive coordinate aliasing") {
+        const Grid grid(0., 1., 126);
+        const auto id = grid.index_to_id((grid.get_N() - 1) / 3);
+        REQUIRE(grid.coord_to_id(grid.id_to_coord(id)) != id);
+        const auto basis = make_basis_mps<Complex>(id);
+        const auto error = error_TT_on_grid_point(basis, make_one_mps<Complex>(126), grid, 4);
+        REQUIRE(error.l_ref == std::vector<Complex>{0., 1., 0., 0.});
+    }
+
+    const auto ones = make_one_mps<Complex>(3);
+    const Grid grid(1., 9., 3);
+    SECTION("uniform indices round ties upward and may repeat") {
+        const auto uniform = error_TT_on_grid_point(ones, ones, grid, 3);
+        REQUIRE(uniform.l_point == std::vector<double>{1., 5., 8.});
+        const auto repeated = error_TT_on_grid_point(ones, ones, grid, 9);
+        REQUIRE(repeated.l_point == std::vector<double>{1., 2., 3., 4., 5., 5., 6., 7., 8.});
+    }
+    SECTION("logarithmic samples report the snapped coordinates") {
+        const auto logarithmic = error_TT_on_grid_point(ones, ones, grid, 3, true);
+        REQUIRE(logarithmic.l_point == std::vector<double>{1., 3., 8.});
+        REQUIRE_THROWS_AS(error_TT_on_grid_point(ones, ones, Grid(0., 1., 3), 3, true),
+                          std::invalid_argument);
+    }
+    SECTION("one sample uses the first grid point; zero samples are invalid") {
+        for (bool logarithmic : {false, true}) {
+            REQUIRE(error_TT_on_grid_point(ones, ones, grid, 1, logarithmic).l_point ==
+                    std::vector<double>{1.});
+            REQUIRE_THROWS_AS(error_TT_on_grid_point(ones, ones, grid, 0, logarithmic),
+                              std::invalid_argument);
+        }
+    }
+}
 
 TEST_CASE("double FFT test data can be saved and reloaded", "[fft][double]")
 {
