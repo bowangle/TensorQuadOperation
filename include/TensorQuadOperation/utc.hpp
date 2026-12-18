@@ -433,6 +433,12 @@ std::vector<Tensor3D<T>> qrsvd_contract_mpo_mps(const MPO<T>& mpo, const MPS<T>&
 
 namespace optimized {
 
+inline void check_sweep_count(int n_sweeps)
+{
+    if (n_sweeps <= 0)
+        throw std::invalid_argument("utc::optimize_dm_generic: n_sweeps must be positive");
+}
+
 // =====================================================================
 //        MPO @ MPS via variational (DMRG-like) fitting sweeps
 // =====================================================================
@@ -793,6 +799,7 @@ std::vector<Tensor3D<T>> run_sweeps(
     int max_bond_dim, int order, int n_sweeps, int ordering,
     const Tensor3D<T>& left_boundary, const Tensor3D<T>& right_boundary)
 {
+    check_sweep_count(n_sweeps);
     for (int s = 0; s < n_sweeps; ++s) {
         if (order == 1)
             guess = optimize_1site_pass(guess, mpo, mps, ordering, left_boundary, right_boundary);

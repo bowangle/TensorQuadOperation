@@ -89,7 +89,7 @@ void test_fft_ifft_roundtrip(const std::string& type_name, const Sint padding_bi
         std::cout << "  chi_fft: " << fft.get_chi() << "\n";
 
         // Inverse FFT (pass original a so the phase is correctly undone)
-        fft.ifft_vanilla(/*do_shift=*/true, primal_a);
+        fft.ifft_vanilla(primal_a, /*do_shift=*/true);
         std::cout << "  chi_ifft: " << fft.get_chi() << "\n";
 
         // Compare

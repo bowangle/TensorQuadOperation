@@ -5,6 +5,7 @@
 #include <string>
 #include <chrono>
 #include <cmath>
+#include <stdexcept>
 
 using TensorQuadOperation::TT;
 
@@ -637,11 +638,82 @@ void test_tt(const std::string& name, const std::string& filename, int n_points 
     std::cout << "Total time for " << name << ": " << elapsed_ms(t_type) << " ms\n";
 }
 
+template<typename Exception, typename Function>
+void check_throws(Function function, const char* message)
+{
+    try {
+        function();
+    } catch (const Exception&) {
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+void test_train_boundaries()
+{
+    using Scalar = std::complex<double>;
+    using Core = xfac_quad::Tensor3D<Scalar>;
+    using Train = TT<Scalar>;
+    using Cores = std::vector<Core>;
+
+    // The full train has singular values 2 and 1, but the first core alone
+    // gives the larger weight to the second channel.
+    Core a(1, 2, 2), b(2, 3, 1);
+    a(0, 0, 0) = 0.25;
+    a(0, 1, 1) = 4;
+    b(0, 0, 0) = 8;
+    b(1, 2, 0) = 0.25;
+    const Cores cores{a, b};
+    for (int invalid : {-2, 2})
+        check_throws<std::out_of_range>([&] { Train train(cores, 1, -1, invalid); },
+                                        "invalid initial center accepted");
+
+    for (int order : {0, 1, 2}) {
+        auto raw = Train::change_ordering(Train(cores, 1, -1, -1), order);
+        check_throws<std::out_of_range>([&] { raw.increase_w(); }, "advanced undefined center");
+        check_throws<std::out_of_range>([&] { raw.decrease_w(); }, "decreased undefined center");
+        check_throws<std::out_of_range>([&] { raw.eval({-1, 0}); }, "negative index accepted");
+        check_throws<std::out_of_range>([&] { raw.eval_list({{1, 2}, {0, 3}}); }, "large index accepted");
+        check_throws<std::invalid_argument>([&] { raw.eval_list({{0, 0}, {0}}); }, "short point accepted");
+        if (raw.eval({1, 2}) != Scalar(1))
+            throw std::runtime_error("valid physical index evaluated incorrectly");
+
+        for (int center : {0, 1}) {
+            auto train = raw;
+            train.shift_w(center, true);
+            if (train.get_w() != center || train.get_chi() != 1 ||
+                std::abs(train.eval({0, 0}) - Scalar(2)) > 1e-12 ||
+                std::abs(train.eval({1, 2})) > 1e-12)
+                throw std::runtime_error("initial compression lost the dominant channel");
+        }
+        raw.shift_w(0);
+        check_throws<std::out_of_range>([&] { raw.decrease_w(); }, "moved past first site");
+        check_throws<std::out_of_range>([&] { raw.shift_w(2, true); }, "invalid shift accepted");
+        if (raw.get_w() != 0 || raw.get_chi() != 2)
+            throw std::runtime_error("invalid shift changed the train");
+        raw.shift_w(1);
+        check_throws<std::out_of_range>([&] { raw.increase_w(); }, "moved past last site");
+        check_throws<std::out_of_range>([&] { raw.shift_w(-1); }, "negative shift accepted");
+
+        Core open(3, 2, 4);
+        open(2, 1, 3) = 1;
+        const Train single(Cores{open}, 0, -1, -1);
+        const Train pair(Cores{Core(3, 2, 5), Core(5, 3, 4)}, 0, -1, -1);
+        const auto one_zero = Train::change_ordering(single, order) * Scalar(0);
+        const auto two_zero = Train::change_ordering(pair, order) * Scalar(0);
+        if (one_zero.get_core().front().data.back() != Scalar(0) ||
+            one_zero.compute_list_chi() != std::vector<int>{3, 4} ||
+            two_zero.compute_list_chi() != std::vector<int>{3, 1, 4})
+            throw std::runtime_error("zero scaling failed on an open train");
+    }
+}
+
 // ============================================================
 // Main
 // ============================================================
 int main()
 {
+    test_train_boundaries();
     const std::string file = "gE<_site[[1, 0], [0, 0]].tt";
     const int n_points = 1000;  // change here to control
 

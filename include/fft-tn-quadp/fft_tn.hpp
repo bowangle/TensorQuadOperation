@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <tuple>
 #include <vector>
@@ -159,7 +160,7 @@ public:
             mps = _fft_shift(mps);
 
         // 6. Update grid to dual grid
-        grid = grid.build_dual_grid(do_shift);
+        _use_dual_grid(do_shift);
     }
 
     // --- trapezoid FFT (with trapezoid rule) ---
@@ -206,7 +207,7 @@ public:
             mps = _fft_shift(mps);
 
         // 7. Update grid to dual grid
-        grid = grid.build_dual_grid(do_shift);
+        _use_dual_grid(do_shift);
     }
 
     void fft_discontinuous_with_loop(const std::vector<RealScalar> &l_disc,
@@ -278,7 +279,7 @@ public:
         mps_phase = MPS<Cscalar>(mps_phase.get_core(), max_chi, reltol, mps_phase.get_w());
         mps = MPO<Cscalar>::from_mps(mps_phase)._mul(mps, method);
         if (do_shift) mps = _fft_shift(mps);
-        grid = grid.build_dual_grid(do_shift);
+        _use_dual_grid(do_shift);
     }
 
     // --- FFT of a piecewise-continuous function, trapezoid-corrected ---
@@ -372,25 +373,30 @@ public:
             mps = _fft_shift(mps);
 
         // 7. Update grid to dual grid
-        grid = grid.build_dual_grid(do_shift);
+        _use_dual_grid(do_shift);
     }
 
     // --- vanilla inverse FFT (no trapezoid rule) ---
     // `a_primal` is the left bound of the ORIGINAL energy interval (E_0).
     // It cannot be recovered from the dual grid, so it must be supplied.
     // `do_shift` must match the value used in the forward transform.
-    // WARNING TODO to test, cycle with fft -> ifft ->fft
-    // WARNING TODO not retested
     void ifft_vanilla(RealScalar a_primal, bool do_shift = true)
     {
+        // A loaded spectrum only supplies the spacing. A forward transform also
+        // preserves the exact padded bounds and the reference used for indexing.
+        const RealScalar dt = grid.get_dx();
+        const auto restored_grid = primal_grid && primal_grid->get_a() == a_primal
+            ? *primal_grid
+            : QTGrid<RealScalar, Sint>(a_primal, a_primal + RealScalar(2) * pi<RealScalar>() / dt,
+                                       grid.get_nBits());
+
         // 1. Undo the fftshift (swapping the MSB physical index is an involution)
         if (do_shift)
             mps = _fft_shift(mps);
 
         // 2. Undo the time-dependent phase: multiply by exp(+1j * t * a)
         //    dt is the dual-grid spacing, i.e. the current grid.get_dx()
-        RealScalar dt = grid.get_dx();
-        auto mps_phase = _phase_mps_exp_1j_t_a_conj(grid.get_nBits(), a_primal, dt);
+        auto mps_phase = _phase_mps_exp_1j_t_a(grid.get_nBits(), -a_primal, dt);
         mps_phase = MPS<Cscalar>(mps_phase.get_core(), max_chi, reltol, mps_phase.get_w());
         auto phase_mpo = MPO<Cscalar>::from_mps(mps_phase);
         mps = phase_mpo._mul(mps);
@@ -409,7 +415,8 @@ public:
                         mps.get_reltol(), mps.get_w());
 
         // 6. Recover the primal grid
-        grid = grid.build_dual_grid(do_shift);
+        grid = restored_grid;
+        primal_grid.reset();
     }
 
     Eigen::Index get_chi() const { return mps.get_chi(); }
@@ -421,10 +428,18 @@ public:
 private:
     MPS<Cscalar> mps;
     QTGrid<RealScalar, Sint> grid;
+    std::optional<QTGrid<RealScalar, Sint>> primal_grid;
     MPO<Cscalar> QFT_E_T;
     int padding_bit;
     RealScalar reltol = Eigen::NumTraits<RealScalar>::epsilon() * 100;
     int max_chi;
+
+    void _use_dual_grid(bool centered)
+    {
+        auto dual = grid.build_dual_grid(centered);
+        primal_grid = grid;
+        grid = std::move(dual);
+    }
 
     // --- padding -----------------------------------------------------------
     static void _add_one_slow_bit(MPS<Cscalar>& mps, QTGrid<RealScalar, Sint>& grid)

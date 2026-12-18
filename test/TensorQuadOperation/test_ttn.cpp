@@ -467,6 +467,12 @@ void test_ttn(const std::string& type_name, int function_id, const std::string& 
         check_throws<std::invalid_argument>([&] { ttn.canonify_to_center(missing_node); }, "invalid canonical centre rejected");
         check_throws<std::invalid_argument>([&] { ttn.move_canonical_center(missing_node); }, "invalid movement target rejected");
         check_throws<std::invalid_argument>([&] { (void)ttn.eval({}); }, "wrong evaluation dimension rejected");
+        check_throws<std::invalid_argument>([&] { ttn.eval_list({points.front(), {}}); },
+                                            "wrong evaluation dimension in batch rejected");
+        auto invalid_point = points.front();
+        invalid_point.front() = -1;
+        check_throws<std::out_of_range>([&] { ttn.eval_list({points.front(), invalid_point}); },
+                                       "invalid physical index in batch rejected");
         check_throws<std::runtime_error>([&] { TTN<T> missing(output_dir + "missing/input.tt"); }, "missing file rejected");
         check_same_body(original, ttn.get_TTN_body());
     });
@@ -609,6 +615,24 @@ void test_branch_operations()
                     operator_cores.push_back(std::move(core));
                 }
                 MPO<T> mpo(std::move(operator_cores), 0, Real(-1));
+                if (branch_id == 0 && length > 1 && !reverse_axes) {
+                    MPO<T> aligned(TensorQuadOperation::TT<T>::change_ordering(mpo, 2));
+                    aligned.shift_w(length - 1);
+                    for (int sweeps : {0, -1}) {
+                        check_throws<std::invalid_argument>([&] {
+                            TensorQuadOperation::utc::optimized::optimize_dm_generic(
+                                aligned, extracted, Real(-1), 0, 2, sweeps);
+                        }, "direct optimizer rejects nonpositive sweep count");
+                        check_throws<std::invalid_argument>([&] {
+                            aligned._mul(extracted, "optimize", 2, sweeps);
+                        }, "MPO rejects nonpositive sweep count");
+                        check(aligned.get_w() == length - 1, "invalid sweep count preserves MPO center");
+                        check_throws<std::invalid_argument>([&] {
+                            roundtrip.mul_branch(branch_id, mpo, true, "optimize", 2, sweeps);
+                        }, "branch rejects nonpositive sweep count");
+                        check(roundtrip.get_w() == center, "invalid sweep count preserves tree center");
+                    }
+                }
                 std::vector<T> expected(points.size(), T(0));
                 for (std::size_t output = 0; output < points.size(); ++output) {
                     expected[output] = identity_weight * original_values[output];

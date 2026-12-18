@@ -354,6 +354,8 @@ public:
                 throw std::invalid_argument("TTN::mul_branch: expected physical dimension two");
         if (method != "zip-up" && method != "qrsvd" && method != "optimize")
             throw std::invalid_argument("TTN::mul_branch: unknown multiplication method");
+        if (method == "optimize")
+            utc::optimized::check_sweep_count(n_sweeps);
         const int original_w = w;
         // 1: move canonical center of the tree in the branch root
         // _extract_branch optionally compresses during this move.
@@ -527,11 +529,9 @@ public:
     // Evaluate the TTN at a list of points.
     std::vector<T> eval_list(const std::vector<std::vector<int>>& points) const
     {
-        std::vector<T> results(points.size());
-        #pragma omp parallel for schedule(static)
-        for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(points.size()); ++i)
-            results[i] = eval(points[i]);
-        return results;
+        return detail::evaluate_points<T>(points, [this](const auto& id) {
+            return eval(id);
+        });
     }
 
     // One dimension per tree bond, in node/neighbor order, without boundary padding.

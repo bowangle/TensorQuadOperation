@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <exception>
 #include <random>
 #include <stdexcept>
 #include <tuple>
@@ -13,6 +15,29 @@
 #include <xfac_quad/matrix/mat_decomp.h>
 
 namespace TensorQuadOperation {
+
+namespace detail {
+template<typename T, typename Evaluate>
+std::vector<T> evaluate_points(const std::vector<std::vector<int>>& points, Evaluate evaluate)
+{
+    std::vector<T> results(points.size());
+    std::exception_ptr failure;
+    #pragma omp parallel for schedule(static)
+    for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(points.size()); ++i) {
+        try {
+            results[i] = evaluate(points[i]);
+        } catch (...) {
+            // Exceptions must be caught by the same OpenMP worker that raised them.
+            #pragma omp critical(tensorquad_evaluation_error)
+            {
+                if (!failure) failure = std::current_exception();
+            }
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
+    return results;
+}
+} // namespace detail
 
 /// The first core's left bond and the last core's right bond may be dangling.
 /// Either or both boundary bonds may have dimension greater than one.
@@ -32,6 +57,12 @@ class TT{
     RealScalar reltol_param;    // -1 for no trucation on reltol
 
     private:
+    void check_center(int site) const
+    {
+        if (site < 0 || site >= nBit)
+            throw std::out_of_range("TT: canonical center outside the train");
+    }
+
     void check_eval_boundaries() const
     {
         if (core.empty()) return;
@@ -150,23 +181,27 @@ class TT{
     // Skip the boundary check when the caller has already validated both bonds.
     T eval(std::vector<int> const& id, bool check_boundaries = true) const
     {
-        if (int(id.size()) != nBit) throw std::invalid_argument("TT::eval: id.size() != nBit");
+        if (id.size() != core.size()) throw std::invalid_argument("TT::eval: id.size() != nBit");
         if (check_boundaries) check_eval_boundaries();
+        if (ordering < 0 || ordering > 2)
+            throw std::invalid_argument("TT::eval: ordering must be 0, 1 or 2");
 
         MatrixX a = MatrixX::Identity(1, 1), b;
         for (int k = 0; k < nBit; k++) {
+            const auto& tensor = core[k];
+            const std::array<Eigen::Index, 3> shape{tensor.n_rows, tensor.n_cols, tensor.n_slices};
+            if (id[k] < 0 || id[k] >= shape[ordering])
+                throw std::out_of_range("TT::eval: physical index out of range");
             switch (ordering) {
                 case 0:
-                    b.noalias() = a * core[k].row_as_mat_const(id[k]);
+                    b.noalias() = a * tensor.row_as_mat_const(id[k]);
                     break;
                 case 1:
-                    b.noalias() = a * core[k].col_as_mat_const(id[k]);
+                    b.noalias() = a * tensor.col_as_mat_const(id[k]);
                     break;
                 case 2:
-                    b.noalias() = a * core[k].slice_const(id[k]);
+                    b.noalias() = a * tensor.slice_const(id[k]);
                     break;
-                default:
-                    throw std::invalid_argument("TT::eval: ordering must be 0, 1 or 2");
             }
             a.swap(b);
         }
@@ -278,6 +313,8 @@ class TT{
 
     void _left_canonify_k(int k, bool compress = false)
     {
+        if (k < 0 || k >= nBit - 1)
+            throw std::out_of_range("TT::_left_canonify_k: missing site or right neighbor");
         if (ordering < 0 || ordering > 2)
             throw std::invalid_argument("TT::_left_canonify_k: ordering must be 0, 1 or 2");
 
@@ -325,6 +362,8 @@ class TT{
 
     void _right_canonify_k(int k, bool compress = false)
     {
+        if (k <= 0 || k >= nBit)
+            throw std::out_of_range("TT::_right_canonify_k: missing site or left neighbor");
         if (ordering < 0 || ordering > 2)
             throw std::invalid_argument("TT::_right_canonify_k: ordering must be 0, 1 or 2");
 
@@ -373,14 +412,12 @@ class TT{
 
     void increase_w(bool compress=false)
     {
-        // Move the working site to the left
         _left_canonify_k(w, compress);
         w += 1;
     }
 
     void decrease_w(bool compress=false)
     {
-        //Move the working site to the right
         _right_canonify_k(w, compress);
         w -= 1;
     }
@@ -389,18 +426,26 @@ class TT{
     {
         if (new_w == -1)
             return;
-        for (int i = 0; i < new_w; i++)
-            _left_canonify_k(i, compress);
-        for (int i = static_cast<int>(core.size()) - 1; i > new_w; i--)
-            _right_canonify_k(i, compress);
-        this->w = new_w;
+        check_center(new_w);
+        // Establish an orthonormal environment before truncating any bond.
+        const int start = compress ? 0 : new_w;
+        for (int i = 0; i < start; i++)
+            _left_canonify_k(i);
+        for (int i = nBit - 1; i > start; i--)
+            _right_canonify_k(i);
+        w = start;
+        if (compress) {
+            while (w < nBit - 1) increase_w(true);
+            while (w > new_w) decrease_w(false);
+        }
     }
 
     void shift_w(int new_w, bool compress=false)
     {
+        check_center(new_w);
         if (w == -1)
         {
-            _initialize_w(new_w);
+            _initialize_w(new_w, compress);
             return;
         }
 
@@ -572,15 +617,20 @@ class TT{
         if (scalar == T(0)) {
             if (ordering < 0 || ordering > 2)
                 throw std::invalid_argument("TT::operator*=: ordering must be 0, 1 or 2");
-            for (auto& tensor : core) {
+            const int left = ordering == 0 ? 1 : 0;
+            const int right = ordering == 2 ? 1 : 2;
+            for (int k = 0; k < nBit; ++k) {
+                auto& tensor = core[k];
                 const std::array<Eigen::Index, 3> stored_shape{tensor.n_rows, tensor.n_cols, tensor.n_slices};
                 std::array<Eigen::Index, 3> zero_shape{1, 1, 1};
                 zero_shape[ordering] = stored_shape[ordering];
+                if (k == 0) zero_shape[left] = stored_shape[left];
+                if (k == nBit - 1) zero_shape[right] = stored_shape[right];
                 tensor = xfac_quad::Tensor3D<T>(zero_shape[0], zero_shape[1], zero_shape[2]);
             }
             w = -1;
         }
-        else {
+        else if (!core.empty()) {
             int k = (w == -1) ? 0 : w;
             for (auto& x : core[k].data)
                 x *= scalar;
@@ -628,11 +678,9 @@ class TT{
     std::vector<T> eval_list(std::vector<std::vector<int>> const& points) const
     {
         check_eval_boundaries();
-        std::vector<T> results(points.size());          // pre-size, no push_back
-        #pragma omp parallel for schedule(static)
-        for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(points.size()); ++i)
-            results[i] = eval(points[i], /*check_boundaries=*/false);
-        return results;
+        return detail::evaluate_points<T>(points, [this](const auto& id) {
+            return eval(id, /*check_boundaries=*/false);
+        });
     }
 
     // List the bond dimensions from the left boundary through the right boundary.

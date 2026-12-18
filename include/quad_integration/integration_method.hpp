@@ -205,17 +205,13 @@ typename QuanticsIntegrator1D<Cscalar, Sint>::IndexRange coordinate_range_impl(
             return grid.get_N();
         }
 
-        const std::vector<int> bits = grid.coord_to_id(coordinate);
+        const Sint index = grid.coord_to_index(coordinate);
         if (policy == GridBoundaryPolicy::require_exact &&
-            grid.id_to_coord(bits) != coordinate) {
+            grid.index_to_coord(index) != coordinate) {
             throw std::invalid_argument(
                 "coordinate_range requires coordinates on the Quantics grid");
         }
 
-        Sint index = 0;
-        for (std::size_t bit = 0; bit < bits.size(); ++bit) {
-            index |= Sint(bits[bit]) << bit;
-        }
         return index;
     };
 

@@ -3,6 +3,7 @@
 #include "TensorQuadOperation/mpo_base.hpp"
 
 #include <cstddef>
+#include <iostream>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -197,6 +198,12 @@ std::pair<TensorQuadOperation::MPS<Scalar>, ValueGrid> make_indefinite_integral_
     return {std::move(out), value_grid};
 }
 
+inline void warn_indefinite_upper_endpoint()
+{
+    std::cerr << "[integrate_indefinite warning] A bound equals b. "
+                 "The grid uses the prefix at b - dx, which excludes the last cell.\n";
+}
+
 /// Evaluate an indefinite-integral MPS at two grid coordinates and return
 /// F(x_max) - F(x_min).
 template<typename Scalar, typename Grid>
@@ -208,6 +215,9 @@ Scalar integrate_indefinite_method(
 {
     if (static_cast<int>(indefinite_values.get_core().size())!= grid.get_nBits())
         throw std::invalid_argument("integrate_indefinite_method: MPS length differs from grid nBits");
+
+    if (x_min == grid.get_b() || x_max == grid.get_b())
+        warn_indefinite_upper_endpoint();
 
     const std::vector<int> id_min = grid.coord_to_id(x_min);
     const std::vector<int> id_max = grid.coord_to_id(x_max);
@@ -240,7 +250,12 @@ std::vector<Scalar> integrate_indefinite_method(
 
     std::vector<Scalar> results;
     results.reserve(x_min.size());
+    bool warned = false;
     for (std::size_t index = 0; index < x_min.size(); ++index) {
+        if (!warned && (x_min[index] == grid.get_b() || x_max[index] == grid.get_b())) {
+            warn_indefinite_upper_endpoint();
+            warned = true;
+        }
         const std::vector<int> id_min = grid.coord_to_id(x_min[index]);
         const std::vector<int> id_max = grid.coord_to_id(x_max[index]);
         results.push_back(evaluate_cached(id_max) - evaluate_cached(id_min));

@@ -784,8 +784,8 @@ TEST_CASE("quantics integrator forwards fit diagnostics to spdlog",
     const std::string messages = log_output.str();
     REQUIRE(messages.find("========== FIT PARAMETERS ==========") !=
             std::string::npos);
-    REQUIRE(messages.find("sweep 1 |pivot error|") != std::string::npos);
-    REQUIRE(messages.find("Max bond dim:") != std::string::npos);
+    REQUIRE(messages.find("iteration 1 |pivot error|") != std::string::npos);
+    REQUIRE(messages.find("max bond dim:") != std::string::npos);
 
     const auto indefinite_conv_values = build_indefinite_conv<double>(
         integrator, files.prefix(), /*max_bond_dim=*/8, /*reltol=*/1e-12);

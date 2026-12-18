@@ -225,6 +225,8 @@ public:
         // Scalar types must match
         static_assert(std::is_same_v<T, U>,
                       "MPO::_mul: the scalar type T of the MPO and the MPS must be identical");
+        if (method == "optimize")
+            utc::optimized::check_sweep_count(n_sweeps);
 
         // keep in mind the old position of the canonical center
         int w0_mps = other.get_w();
